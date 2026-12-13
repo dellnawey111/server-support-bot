@@ -26,7 +26,7 @@ class AdminStates(StatesGroup):
     waiting_for_broadcast = State()
     waiting_for_buttons = State()
 
-# Глобальные переменные для рассылки
+# Глобальные переменные
 broadcast_message_id = None
 broadcast_chat_id = None
 broadcast_keyboard = None
@@ -34,8 +34,10 @@ broadcast_keyboard = None
 # ═══════════════════════════════════════════════════════════
 # БАЗА ДАННЫХ
 # ═══════════════════════════════════════════════════════════
+DB_PATH = '/app/users.db'
+
 def init_db():
-    conn = sqlite3.connect('users.db')
+    conn = sqlite3.connect(DB_PATH)
     conn.execute('CREATE TABLE IF NOT EXISTS users (chat_id INTEGER PRIMARY KEY)')
     conn.execute('''CREATE TABLE IF NOT EXISTS tickets 
                     (admin_msg_id INTEGER PRIMARY KEY, user_id INTEGER, ticket_num INTEGER)''')
@@ -45,7 +47,7 @@ def init_db():
     conn.close()
 
 def add_user(chat_id):
-    conn = sqlite3.connect('users.db')
+    conn = sqlite3.connect(DB_PATH)
     try:
         conn.execute('INSERT OR IGNORE INTO users (chat_id) VALUES (?)', (chat_id,))
         conn.commit()
@@ -53,13 +55,13 @@ def add_user(chat_id):
         conn.close()
 
 def get_all_users():
-    conn = sqlite3.connect('users.db')
+    conn = sqlite3.connect(DB_PATH)
     users = conn.execute('SELECT chat_id FROM users').fetchall()
     conn.close()
     return [u[0] for u in users]
 
 def get_next_ticket():
-    conn = sqlite3.connect('users.db')
+    conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute('UPDATE counter SET last_ticket = last_ticket + 1 WHERE id = 1')
     conn.commit()
@@ -69,7 +71,7 @@ def get_next_ticket():
     return ticket
 
 def save_ticket(admin_msg_id, user_id, ticket_num):
-    conn = sqlite3.connect('users.db')
+    conn = sqlite3.connect(DB_PATH)
     conn.execute('INSERT OR REPLACE INTO tickets (admin_msg_id, user_id, ticket_num) VALUES (?, ?, ?)', 
                  (admin_msg_id, user_id, ticket_num))
     conn.commit()
@@ -78,11 +80,26 @@ def save_ticket(admin_msg_id, user_id, ticket_num):
 init_db()
 
 # ═══════════════════════════════════════════════════════════
+# СИНХРОНИЗАЦИЯ (Слушаем сигнал от основного бота)
+# ═══════════════════════════════════════════════════════════
+@dp.message(F.text == "sync")
+async def sync_message(message: Message):
+    # Записываем пользователя в базу
+    add_user(message.chat.id)
+    # Сразу удаляем техническое сообщение "sync"
+    try:
+        await message.delete()
+    except:
+        pass
+
+# ═══════════════════════════════════════════════════════════
 # ПОЛЬЗОВАТЕЛИ
 # ═══════════════════════════════════════════════════════════
 @dp.message(CommandStart())
 async def start_cmd(message: Message):
-    add_user(message.chat.id)
+    if message.from_user.id != ADMIN_ID:
+        add_user(message.chat.id)
+        
     text = (
         '👋<b>Здравствуйте! Это официальная поддержка Server Invest.</b>\n\n'
         '❓<b>Если у вас возникла проблема или вопрос, пожалуйста, опишите её в одном сообщении. </b>\n\n'
@@ -114,13 +131,12 @@ async def user_message(message: Message):
             message_id=message.message_id,
             reply_to_message_id=header_msg.message_id
         )
-        # Сохраняем связь: ID сообщения у админа -> ID пользователя
         save_ticket(sent_msg.message_id, message.from_user.id, ticket_num)
         save_ticket(header_msg.message_id, message.from_user.id, ticket_num)
         
         await message.answer(f"✅ Ваше обращение <b>#{ticket_num}</b> принято. Ожидайте ответа.")
     except Exception as e:
-        await message.answer("❌ Произошла ошибка при отправке. Попробуйте позже.")
+        await message.answer("❌ Произошла ошибка при отправке.")
         print(f"Ошибка: {e}")
 
 # ═══════════════════════════════════════════════════════════
@@ -129,15 +145,9 @@ async def user_message(message: Message):
 @dp.callback_query(F.data.startswith("reply_"))
 async def reply_button_handler(callback: types.CallbackQuery, state: FSMContext):
     user_id = int(callback.data.split("_")[1])
-    
-    # Сохраняем ID пользователя в состояние
     await state.update_data(reply_to_user=user_id)
     await state.set_state(AdminStates.waiting_for_reply)
-    
-    await callback.message.answer(
-        f"Введите текст ответа для пользователя (ID: {user_id}).\n"
-        f"Отправьте сообщение, и оно уйдет этому пользователю."
-    )
+    await callback.message.answer(f"Введите текст ответа для пользователя (ID: {user_id}):")
     await callback.answer()
 
 @dp.message(AdminStates.waiting_for_reply, F.from_user.id == ADMIN_ID)
@@ -146,17 +156,14 @@ async def process_admin_reply(message: Message, state: FSMContext):
         await state.clear()
         await message.answer("❌ Ответ отменен.")
         return
-        
     data = await state.get_data()
     user_id = data.get('reply_to_user')
-    
     if user_id:
         try:
             await bot.send_message(chat_id=user_id, text=message.text)
-            await message.answer("✅ Ответ отправлен пользователю.")
+            await message.answer("✅ Ответ отправлен.")
         except Exception as e:
             await message.answer(f"❌ Не удалось отправить: {e}")
-            
     await state.clear()
 
 # ═══════════════════════════════════════════════════════════
@@ -170,13 +177,12 @@ async def admin_panel(message: Message):
             [InlineKeyboardButton(text="🖥 Админ-панель сайта", url="https://server-invest.ru/admin")]
         ]
     )
-    await message.answer("<b>👑 Добро пожаловать в админ-панель</b>\n\nВыберите действие:", reply_markup=keyboard)
+    await message.answer("<b>👑 Админ-панель</b>\n\nВыберите действие:", reply_markup=keyboard)
 
 @dp.callback_query(F.data == "admin_broadcast", F.from_user.id == ADMIN_ID)
 async def start_broadcast(callback: types.CallbackQuery, state: FSMContext):
     await callback.message.answer(
-        "Отправьте сообщение для рассылки (текст, фото или видео).\n\n"
-        "После отправки появится кнопка <b>'Отправить всем'</b>.\n"
+        "Отправьте сообщение для рассылки (текст, фото или видео).\n"
         "Для отмены: /cancel"
     )
     await state.set_state(AdminStates.waiting_for_broadcast)
@@ -186,7 +192,7 @@ async def start_broadcast(callback: types.CallbackQuery, state: FSMContext):
 async def process_broadcast_message(message: Message, state: FSMContext):
     if message.text == "/cancel":
         await state.clear()
-        await message.answer("❌ Рассылка отменена.")
+        await message.answer("❌ Отменено.")
         return
 
     global broadcast_message_id, broadcast_chat_id, broadcast_keyboard
@@ -197,35 +203,80 @@ async def process_broadcast_message(message: Message, state: FSMContext):
     keyboard = InlineKeyboardMarkup(
         inline_keyboard=[
             [InlineKeyboardButton(text="🚀 Отправить всем", callback_data="confirm_broadcast")],
+            [InlineKeyboardButton(text="➕ Добавить кнопки", callback_data="add_buttons")],
             [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_broadcast")]
         ]
     )
     
     await message.answer(
         "✅ Сообщение сохранено!\n\n"
-        "Нажмите 'Отправить всем' для запуска рассылки.",
+        "Вы можете добавить кнопки или сразу отправить.",
         reply_markup=keyboard
     )
+
+@dp.callback_query(F.data == "add_buttons", F.from_user.id == ADMIN_ID)
+async def ask_buttons(callback: types.CallbackQuery, state: FSMContext):
+    await callback.message.answer(
+        "Отправьте кнопки в формате (каждая с новой строки):\n"
+        "<code>Текст | https://ссылка</code>\n\n"
+        "Пример:\n"
+        "<code>Купить | https://server-invest.ru</code>"
+    )
     await state.set_state(AdminStates.waiting_for_buttons)
+    await callback.answer()
+
+@dp.message(AdminStates.waiting_for_buttons, F.from_user.id == ADMIN_ID)
+async def process_buttons(message: Message, state: FSMContext):
+    if message.text == "/cancel":
+        await state.clear()
+        await message.answer("❌ Отменено.")
+        return
+    try:
+        lines = message.text.split("\n")
+        keyboard = []
+        for line in lines:
+            if "|" in line:
+                btn_text, btn_url = line.split("|", 1)
+                keyboard.append([InlineKeyboardButton(text=btn_text.strip(), url=btn_url.strip())])
+        
+        if not keyboard:
+            await message.answer("❌ Неверный формат. Используйте: Текст | Ссылка")
+            return
+
+        global broadcast_keyboard
+        broadcast_keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard)
+        
+        kb = InlineKeyboardMarkup(
+            inline_keyboard=[
+                [InlineKeyboardButton(text="🚀 Отправить всем", callback_data="confirm_broadcast")],
+                [InlineKeyboardButton(text="❌ Отмена", callback_data="cancel_broadcast")]
+            ]
+        )
+        await message.answer(f"✅ Добавлено {len(keyboard)} кнопок!\nНажмите 'Отправить всем'.", reply_markup=kb)
+        await state.clear()
+    except Exception as e:
+        await message.answer(f"❌ Ошибка: {e}")
 
 @dp.callback_query(F.data == "confirm_broadcast", F.from_user.id == ADMIN_ID)
 async def execute_broadcast(callback: types.CallbackQuery, state: FSMContext):
     global broadcast_message_id, broadcast_chat_id, broadcast_keyboard
     
     if not broadcast_message_id:
-        await callback.message.answer("❌ Сообщение не найдено. Начните заново.")
+        await callback.message.answer("❌ Сообщение не найдено.")
         await state.clear()
         return
 
     users = get_all_users()
     
     if not users:
-        await callback.message.answer("❌ В базе нет пользователей для рассылки. Попросите их нажать /start в этом боте.")
+        await callback.message.answer(
+            "❌ В базе нет пользователей.\n\n"
+            "Чтобы они появились, пользователи должны нажать <b>/start</b> в основном боте."
+        )
         await state.clear()
         return
 
-    await callback.message.answer(f"🚀 Начинаю рассылку для {len(users)} пользователей...")
-
+    await callback.message.answer(f"🚀 Рассылка для {len(users)} пользователей...")
     success = 0
     failed = 0
 
@@ -244,7 +295,6 @@ async def execute_broadcast(callback: types.CallbackQuery, state: FSMContext):
             print(f"Ошибка для {chat_id}: {e}")
             
     await callback.message.answer(f"✅ Рассылка завершена.\nУспешно: {success}\nОшибок: {failed}")
-    
     broadcast_message_id = None
     broadcast_chat_id = None
     broadcast_keyboard = None
@@ -258,7 +308,7 @@ async def cancel_broadcast(callback: types.CallbackQuery, state: FSMContext):
     broadcast_chat_id = None
     broadcast_keyboard = None
     await state.clear()
-    await callback.message.answer("❌ Рассылка отменена.")
+    await callback.message.answer("❌ Отменено.")
     await callback.answer()
 
 # ═══════════════════════════════════════════════════════════
